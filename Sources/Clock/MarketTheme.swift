@@ -38,6 +38,29 @@ struct MarketPalette {
     }
 }
 
+struct MarketWorkdayStyle: ToggleStyle {
+    let palette: MarketPalette
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            configuration.label
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(configuration.isOn ? palette.accent : palette.ink)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(configuration.isOn ? palette.wash : palette.surface, in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(configuration.isOn ? palette.accent : palette.border, lineWidth: 1)
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(configuration.isOn ? .isSelected : [])
+    }
+}
+
 struct EarningsChart: View {
     let snapshot: SalarySnapshot
     let palette: MarketPalette

@@ -152,8 +152,10 @@ import ServiceManagement
 
 @MainActor final class MiniPanel: NSPanel {
     var restoreMainWindow: (() -> Void)?
+    var didMoveByDragging: (() -> Void)?
 
-    private var dragStart: (mouse: NSPoint, origin: NSPoint)?
+    private var dragStart: (mouse: NSPoint, origin: NSPoint, didDrag: Bool)?
+    var isDragging: Bool { dragStart?.didDrag == true }
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
@@ -162,15 +164,18 @@ import ServiceManagement
                 dragStart = nil
                 restoreMainWindow?()
             } else {
-                dragStart = (convertPoint(toScreen: event.locationInWindow), frame.origin)
+                dragStart = (convertPoint(toScreen: event.locationInWindow), frame.origin, false)
             }
         case .leftMouseDragged where dragStart != nil:
             guard let start = dragStart else { return }
             let mouse = convertPoint(toScreen: event.locationInWindow)
+            dragStart?.didDrag = true
             setFrameOrigin(NSPoint(x: start.origin.x + mouse.x - start.mouse.x,
                                    y: start.origin.y + mouse.y - start.mouse.y))
         case .leftMouseUp where dragStart != nil:
+            let moved = isDragging && dragStart?.origin != frame.origin
             dragStart = nil
+            if moved { didMoveByDragging?() }
         default:
             super.sendEvent(event)
         }
@@ -178,7 +183,7 @@ import ServiceManagement
 }
 
 @MainActor enum LegacyWindowLayout {
-    static func restore(_ window: NSWindow, name: String, position: String, size: String) {
+    static func restore(_ window: NSWindow, name: String, position: String, size: String, autosave: Bool = true) {
         if !window.setFrameUsingName(name),
            let dir = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first,
            let data = try? Data(contentsOf:dir.appendingPathComponent("com.hmilyhyun.salaryclock/salary-settings.json")),
@@ -204,14 +209,20 @@ import ServiceManagement
                 window.setFrame(frame,display:false)
             }
         }
-        window.setFrameAutosaveName(name)
-        window.saveFrame(usingName:name)
+        if autosave {
+            window.setFrameAutosaveName(name)
+            window.saveFrame(usingName:name)
+        }
     }
 }
 
 @MainActor final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let model = Model()
-    var main: NSWindow!, panel: NSPanel!, status: NSStatusItem!
+    var main: NSWindow!, panel: MiniPanel!, status: NSStatusItem!
+    private let miniPlacementKey = "miniWindowPlacement"
+    private var miniPlacement: MiniWindowPlacement?
+    private var pendingMiniPlacementRestore: DispatchWorkItem?
+
     func applicationDidFinishLaunching(_ note: Notification) {
         main = NSWindow(contentRect:NSRect(x:0,y:0,width:480,height:460),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         main.title = "Salary Clock"
@@ -223,13 +234,26 @@ import ServiceManagement
         LegacyWindowLayout.restore(main,name:"PayDanceMacMain",position:"mainPosition",size:"fullSize")
         let miniPanel = MiniPanel(contentRect:NSRect(x:0,y:0,width:176,height:54),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         miniPanel.restoreMainWindow = { [weak self] in self?.showMain() }
+        miniPanel.didMoveByDragging = { [weak self] in self?.saveMiniPlacement() }
         panel = miniPanel
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.contentView = NSHostingView(rootView:Dashboard(model:model,controller:self,mini:true))
         panel.center()
-        LegacyWindowLayout.restore(panel,name:"PayDanceMacMini",position:"miniPosition",size:"miniSize")
+        if let data = model.store.data(forKey: miniPlacementKey) {
+            miniPlacement = try? JSONDecoder().decode(MiniWindowPlacement.self, from: data)
+        }
+        if miniPlacement == nil {
+            LegacyWindowLayout.restore(panel, name: "PayDanceMacMini", position: "miniPosition", size: "miniSize", autosave: false)
+            saveMiniPlacement()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(scheduleMiniPlacementRestore), name: NSWorkspace.screensDidWakeNotification, object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(scheduleMiniPlacementRestore), name: .init("com.apple.screenIsUnlocked"), object: nil
+        )
         status = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
         status.button?.image = NSImage(systemSymbolName:"clock",accessibilityDescription:"Salary Clock")
         let menu = NSMenu()
@@ -246,6 +270,39 @@ import ServiceManagement
         if model.store.bool(forKey:"mini") { showMini() } else { showMain() }
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        scheduleMiniPlacementRestore(notification)
+    }
+
+    private func saveMiniPlacement() {
+        guard let screen = panel.screen, let id = screen.displayUUID else { return }
+        let placement = MiniWindowPlacement(displayID: id, frame: panel.frame, visibleFrame: screen.visibleFrame)
+        miniPlacement = placement
+        if let data = try? JSONEncoder().encode(placement) {
+            model.store.set(data, forKey: miniPlacementKey)
+        }
+    }
+
+    @objc nonisolated private func scheduleMiniPlacementRestore(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingMiniPlacementRestore?.cancel()
+            let restore = DispatchWorkItem { [weak self] in
+                guard let self, self.panel?.isVisible == true else { return }
+                self.restoreMiniPlacement()
+            }
+            self.pendingMiniPlacementRestore = restore
+            // Display-change and wake notifications can arrive while macOS is still arranging windows.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: restore)
+        }
+    }
+
+    private func restoreMiniPlacement() {
+        guard !panel.isDragging,
+              let frame = miniPlacement?.frame(on: NSScreen.screens.map { ($0.displayUUID, $0.visibleFrame) }),
+              frame != panel.frame else { return }
+        panel.setFrame(frame, display: true)
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         for (selector,title) in [(#selector(showMain),"打开主界面"),(#selector(showMini),"迷你模式"),(#selector(quit),"退出")] {
@@ -267,10 +324,13 @@ import ServiceManagement
         panel.level = top ? .statusBar : .normal
         opacityWindow?.level = panel.level
         guard panel.isVisible else { return }
-        if top {
+        orderMiniPanel()
+    }
+
+    private func orderMiniPanel() {
+        if model.miniIsOnTop {
             panel.orderFrontRegardless()
         } else {
-            // Lowering the level can leave the panel in front of other normal windows.
             panel.orderBack(nil)
         }
     }
@@ -341,11 +401,12 @@ import ServiceManagement
     }
 
     @objc func showMini() {
+        restoreMiniPlacement()
         updatePanel()
         model.store.set(true,forKey:"mini")
         main.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
-        panel.orderFrontRegardless()
+        orderMiniPanel()
         // Dock writes recent-apps asynchronously after the activation policy changes.
         for delay in [0.0, 0.5, 2.0] {
             DispatchQueue.main.asyncAfter(deadline:.now() + delay) { [weak self] in self?.removeRecentDockTile() }
@@ -435,11 +496,19 @@ struct Dashboard: View {
                     Spacer()
                 }.padding()
             }
-        }.preferredColorScheme(theme.colorScheme)
+        }
+        .onChange(of: theme, initial: true) {
+            let appearance = theme.colorScheme.flatMap { NSAppearance(named: $0 == .dark ? .darkAqua : .aqua) }
+            if NSApp.appearance?.name != appearance?.name {
+                NSApp.appearance = appearance
+            }
+        }
         .onAppear { if !mini && !ready { model.sheet = "首次设置" } }
         .sheet(isPresented:Binding(get:{!mini && !model.sheet.isEmpty},set:{if !$0 {model.sheet = ""}})) {
             VStack {
-                Text(model.label(model.sheet)).font(.headline)
+                Text(model.label(model.sheet))
+                    .font(.headline)
+                    .foregroundStyle(theme == .market ? palette.ink : .primary)
                 if model.sheet == "首次设置" {
                     Text((model.language == "en" ? ["Preferences","Pay basis","Work schedule"] : ["偏好设置","薪资模式","工作时间"])[model.step])
                     HStack { ForEach(0..<3) { index in Circle().fill(index <= model.step ? Color.accentColor : Color.secondary.opacity(0.3)).frame(width:8,height:8) } }
@@ -463,13 +532,15 @@ struct Dashboard: View {
                         TextField(model.label("货币符号"),text:$symbol)
                         }
                         if model.sheet != "首次设置" || model.step == 2 {
-                        HStack { ForEach(1...7,id:\.self){day in
-                            let value = day % 7
-                            Toggle((model.language == "en" ? ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"] : ["日","一","二","三","四","五","六"])[value],isOn:Binding(get:{model.config.workdays.contains(value)},set:{on in
-                                model.config.workdays.removeAll{$0 == value}
-                                if on { model.config.workdays.append(value) }
-                            })).toggleStyle(.button)
-                        }}
+                        HStack {
+                            ForEach(1...7, id: \.self) { day in
+                                if theme == .market {
+                                    workdayToggle(day % 7).toggleStyle(MarketWorkdayStyle(palette: palette))
+                                } else {
+                                    workdayToggle(day % 7).toggleStyle(.button)
+                                }
+                            }
+                        }
                         TextField(model.label("上班时间"),text:$model.config.startTime)
                         TextField(model.label("下班时间"),text:$model.config.endTime)
                         Toggle(model.label("午休"),isOn:$model.config.enableLunchBreak)
@@ -507,7 +578,14 @@ struct Dashboard: View {
                             Link("Based on PayDance © 2026 Mr.Baoboer · AGPL-3.0-only", destination:URL(string:"https://github.com/MrBaoboer/PayDance")!)
                         }
                         }
-                    }.formStyle(.grouped)
+                    }
+                    .formStyle(.grouped)
+                    .scrollContentBackground(theme == .market ? .hidden : .automatic)
+                    .background {
+                        if theme == .market {
+                            RoundedRectangle(cornerRadius: 12).fill(palette.surface)
+                        }
+                    }
                 }
                 let invalidConfig = model.sheet != "薪资详情" && model.snapshot(.now).status == .invalidConfig
                 if invalidConfig { Text(model.language == "en" ? "Check the pay amount, workdays and shift times (HH:mm)." : "请检查薪资、工作日和上下班时间（HH:mm）。").foregroundStyle(.red) }
@@ -516,6 +594,14 @@ struct Dashboard: View {
                 .padding().frame(width:470,height:model.sheet == "薪资详情" ? 320 : 610)
                 .background { if theme == .market { palette.canvas } }
         }
+    }
+
+    private func workdayToggle(_ day: Int) -> some View {
+        let labels = model.language == "en" ? ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] : ["日", "一", "二", "三", "四", "五", "六"]
+        return Toggle(labels[day], isOn: Binding(get: { model.config.workdays.contains(day) }, set: { selected in
+            model.config.workdays.removeAll { $0 == day }
+            if selected { model.config.workdays.append(day) }
+        }))
     }
 
     private var windowControls: some View {
