@@ -221,7 +221,7 @@ import ServiceManagement
     var main: NSWindow!, panel: MiniPanel!, status: NSStatusItem!
     private let miniPlacementKey = "miniWindowPlacement"
     private var miniPlacement: MiniWindowPlacement?
-    private var pendingMiniPlacementRestore: DispatchWorkItem?
+    private var pendingMiniPlacementRestore: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         main = NSWindow(contentRect:NSRect(x:0,y:0,width:480,height:460),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
@@ -248,9 +248,11 @@ import ServiceManagement
             LegacyWindowLayout.restore(panel, name: "PayDanceMacMini", position: "miniPosition", size: "miniSize", autosave: false)
             saveMiniPlacement()
         }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(scheduleMiniPlacementRestore), name: NSWorkspace.screensDidWakeNotification, object: nil
-        )
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(scheduleMiniPlacementRestore), name: name, object: nil
+            )
+        }
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(scheduleMiniPlacementRestore), name: .init("com.apple.screenIsUnlocked"), object: nil
         )
@@ -287,13 +289,18 @@ import ServiceManagement
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.pendingMiniPlacementRestore?.cancel()
-            let restore = DispatchWorkItem { [weak self] in
-                guard let self, self.panel?.isVisible == true else { return }
-                self.restoreMiniPlacement()
+            self.pendingMiniPlacementRestore = Task { @MainActor [weak self] in
+                // A waking display can reappear before macOS finishes moving its windows.
+                for delay in [Duration.milliseconds(300), .milliseconds(700), .seconds(1), .seconds(2), .seconds(4)] {
+                    do {
+                        try await Task.sleep(for: delay)
+                    } catch {
+                        return
+                    }
+                    guard let self, self.model.store.bool(forKey: "mini") else { return }
+                    self.restoreMiniPlacement()
+                }
             }
-            self.pendingMiniPlacementRestore = restore
-            // Display-change and wake notifications can arrive while macOS is still arranging windows.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: restore)
         }
     }
 
@@ -413,6 +420,7 @@ import ServiceManagement
         }
     }
     @objc func showMain() {
+        pendingMiniPlacementRestore?.cancel()
         hideOpacity()
         model.store.set(false,forKey:"mini")
         panel.orderOut(nil)
