@@ -239,6 +239,7 @@ import ServiceManagement
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        panel.hasShadow = false
         panel.contentView = NSHostingView(rootView:Dashboard(model:model,controller:self,mini:true))
         panel.center()
         if let data = model.store.data(forKey: miniPlacementKey) {
@@ -471,11 +472,14 @@ struct Dashboard: View {
             if mini {
                 Group {
                     if theme == .market {
-                        MarketMiniAmount(amount: amount, progress: s.progress, opacity: opacity, palette: palette)
+                        MarketMiniAmount(amount: amount, progress: s.progress, palette: palette)
                     } else {
                         Text(amount).font(.title.bold()).monospacedDigit().frame(maxWidth:.infinity,maxHeight:.infinity)
-                            .background(RoundedRectangle(cornerRadius:14).fill(Color(nsColor:.windowBackgroundColor).opacity(opacity)))
                     }
+                }
+                .background {
+                    MiniWindowBackground(opacity: opacity, marketPalette: theme == .market ? palette : nil)
+                        .allowsHitTesting(false)
                 }
                 .contentShape(Rectangle())
                 .accessibilityElement(children: .ignore)

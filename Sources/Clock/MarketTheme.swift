@@ -103,11 +103,9 @@ struct EarningsChart: View {
 struct MarketMiniAmount: View {
     let amount: String
     let progress: Double
-    let opacity: Double
     let palette: MarketPalette
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14)
         HStack(spacing: 8) {
             Image(systemName: "chart.line.uptrend.xyaxis")
                 .font(.system(size: 14, weight: .semibold))
@@ -123,7 +121,6 @@ struct MarketMiniAmount: View {
         .foregroundStyle(palette.accent)
         .padding(.horizontal, 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.cardFill.opacity(opacity), in: shape)
         .overlay(alignment: .bottomLeading) {
             MarketProgress(progress: progress, palette: palette)
                 .frame(height: 2)
@@ -131,7 +128,6 @@ struct MarketMiniAmount: View {
                 .padding(.bottom, 3)
                 .allowsHitTesting(false)
         }
-        .overlay { shape.strokeBorder(palette.border.opacity(opacity), lineWidth: 1).allowsHitTesting(false) }
     }
 }
 
